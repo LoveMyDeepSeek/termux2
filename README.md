@@ -126,7 +126,8 @@ Common metadata for every variant:
 | label | Termux2 |
 | versionName | 0.118.3 (versionCode 1002) |
 | minSdk / targetSdk | 24 / 28 |
-| signing cert SHA-256 | `c76ef8b9ca035345ff87764173c964edb3da2d7d459050853b8ce7ad426d8496` |
+| signing scheme | v2 + v3 (v1/JAR disabled; minSdk is 24, so v2 already covers every supported device) |
+| signing cert SHA-256 | `8be5be462a753e2fbfec49f994a16164542cb43df4a71688787ca0b3f0c1df4b` |
 
 Each release carries `SHA256SUMS`; verify a download with
 `sha256sum -c SHA256SUMS --ignore-missing`.
@@ -135,6 +136,13 @@ The APKs are signed with the maintainer's own key. **Only the public certificate
 APK; the private key is not published and is not in this repository.** Because this signature
 differs from the official Termux signature, the two apps cannot share data -- which is exactly
 what makes them independent.
+
+> **Upgrading from an older Termux2 build.** Earlier builds were signed with a different
+> certificate. Android refuses to update an installed app whose signing certificate changed, so
+> uninstall the old Termux2 first (`adb uninstall org.termux`) and then install the new one.
+> Uninstalling wipes `$PREFIX`; back up `$HOME` and `$PREFIX` beforehand if you need the data.
+> Builds from this release onwards all share the certificate above, so future updates install
+> over the top normally.
 
 `debuggable=true` is intentional and comes from the upstream Termux APK; it lets you
 `adb run-as org.termux` into the app's private directory.
@@ -171,7 +179,8 @@ push to `main` that touches the scripts.
 ## Installing
 
 ```bash
-adb install -r apk/termux2-signed.apk
+# pick the APK matching the device abi
+adb install -r termux2-signed-arm64-v8a.apk
 ```
 
 Installing over an older Termux2 build with a different signature requires an uninstall
