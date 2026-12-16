@@ -25,7 +25,7 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   TERMUX_VERSION: ${{ inputs.version || 'v0.118.3' }}
@@ -35,6 +35,8 @@ jobs:
   build:
     name: ${{ matrix.abi }}
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -122,13 +124,17 @@ jobs:
             exit 0
           fi
           KS="$RUNNER_TEMP/release.p12"
+          PF="$RUNNER_TEMP/release.pass"
           printf '%s' "$T2_KEYSTORE_B64" | base64 -d > "$KS"
-          chmod 600 "$KS"
+          printf '%s' "$T2_KEY_PASS_IN" > "$PF"
+          chmod 600 "$KS" "$PF"
+          # Only paths leave this step. The password never reaches a step output, the
+          # runner log, or any later process environment: pass it as file:<path>.
           {
             echo "sign=true"
             echo "T2_KEYSTORE=$KS"
+            echo "T2_KEY_PASS_FILE=$PF"
             echo "T2_KEY_ALIAS=${{ secrets.T2_KEY_ALIAS || 'release_key' }}"
-            echo "T2_KEY_PASS=$T2_KEY_PASS_IN"
           } >> "$GITHUB_OUTPUT"
           echo "keystore ready: $(stat -c%s "$KS") bytes"
 
@@ -136,7 +142,7 @@ jobs:
         env:
           T2_KEYSTORE: ${{ steps.key.outputs.sign == 'true' && steps.key.outputs.T2_KEYSTORE || '' }}
           T2_KEY_ALIAS: ${{ steps.key.outputs.T2_KEY_ALIAS }}
-          T2_KEY_PASS: ${{ steps.key.outputs.sign == 'true' && steps.key.outputs.T2_KEY_PASS || '' }}
+          T2_KEY_PASS: ${{ steps.key.outputs.sign == 'true' && format('file:{0}', steps.key.outputs.T2_KEY_PASS_FILE) || '' }}
         run: |
           set -euo pipefail
           export T2_ROOT="$PWD" T2_WORK="$PWD/work" T2_OUTDIR="$PWD/out"
@@ -176,7 +182,7 @@ jobs:
       # the keystore must not survive the job
       - name: Shred signing key
         if: always()
-        run: rm -f "$RUNNER_TEMP/release.p12" && sync
+        run: rm -f "$RUNNER_TEMP/release.p12" "$RUNNER_TEMP/release.pass" && sync
 
       - name: Compute checksums
         run: |
@@ -201,6 +207,8 @@ jobs:
     needs: build
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
