@@ -1,0 +1,28 @@
+# --- signing material: never commit these ---
+*.p12
+*.jks
+*.keystore
+*.pem
+*.key
+*pass*.txt
+keystore/
+secrets/
+
+# --- build intermediates ---
+tool/out/
+dex/
+dexout/
+merged/
+*.class
+*.dex
+*.idsig
+termmux2-unsigned.apk
+termux2-aligned.apk
+termux2-labeled.apk
+
+# --- local / OS noise ---
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+*.log
