@@ -1,0 +1,240 @@
+name: Build Termux2
+
+# Termux2 is a binary-rewrite of the official Termux APK, not a from-source build, so this
+# workflow downloads the upstream APKs for each ABI and runs the rewrite pipeline over them.
+#
+# Signing is optional: if T2_KEYSTORE_B64 / T2_KEY_ALIAS / T2_KEY_PASS are not configured the
+# build still succeeds and publishes an unsigned, aligned APK.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'apk/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Upstream Termux version to derive from'
+        required: false
+        default: 'v0.118.3'
+      sign:
+        description: 'Sign the APKs (needs T2_* secrets)'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  TERMUX_VERSION: ${{ inputs.version || 'v0.118.3' }}
+  TERMUX_REPO: termux/termux-app
+
+jobs:
+  build:
+    name: ${{ matrix.abi }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            asset: arm64-v8a
+          - abi: armeabi-v7a
+            asset: armeabi-v7a
+          - abi: x86
+            asset: x86
+          - abi: x86_64
+            asset: x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Android build-tools
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0" "platforms;android-34" >/dev/null
+          BT="$SDK/build-tools/34.0.0"
+          echo "T2_BUILD_TOOLS=$BT" >> "$GITHUB_ENV"
+          echo "T2_D8_JAR=$BT/lib/d8.jar" >> "$GITHUB_ENV"
+          "$BT/aapt" version
+
+      - name: Fetch dexlib2 / d8 helper jars
+        run: |
+          set -euo pipefail
+          mkdir -p libs
+          M=https://repo1.maven.org/maven2
+          G=https://dl.google.com/dl/android/maven2
+          fetch() { curl -fsSL --retry 3 -o "libs/$(basename "$1")" "$1"; }
+          # smali is published to Google Maven, not Maven Central (the Central coordinates 404)
+          fetch "$G/com/android/tools/smali/smali-dexlib2/3.0.3/smali-dexlib2-3.0.3.jar"
+          fetch "$G/com/android/tools/smali/smali-util/3.0.3/smali-util-3.0.3.jar"
+          fetch "$M/com/google/guava/guava/32.0.1-jre/guava-32.0.1-jre.jar"
+          fetch "$M/com/google/guava/failureaccess/1.0.1/failureaccess-1.0.1.jar"
+          fetch "$M/org/jetbrains/annotations/23.0.0/annotations-23.0.0.jar"
+          fetch "$M/com/google/code/findbugs/jsr305/3.0.2/jsr305-3.0.2.jar"
+          echo "T2_SMALI_LIBS=$PWD/libs" >> "$GITHUB_ENV"
+          ls -la libs
+
+      - name: Download upstream Termux APK
+        run: |
+          set -euo pipefail
+          mkdir -p out work
+          URL="https://github.com/${TERMUX_REPO}/releases/download/${TERMUX_VERSION}/termux-app_${TERMUX_VERSION}%2Bgithub-debug_${{ matrix.asset }}.apk"
+          echo "fetching $URL"
+          curl -fSL --retry 5 --retry-delay 3 -o "out/base-${{ matrix.abi }}.apk" "$URL"
+          ls -l "out/base-${{ matrix.abi }}.apk"
+
+      - name: Compile dex rewriters
+        run: |
+          set -euo pipefail
+          mkdir -p scripts/tool/out
+          javac -encoding UTF-8 -cp "libs/*" \
+            -d scripts/tool/out tool/PatchDex.java tool/PatchAm.java
+          ls scripts/tool/out
+
+      # Prepare the keystore up front: make.py signs at the end of the pipeline, so the key has
+      # to exist before it runs. If the secrets are absent the build simply stays unsigned.
+      - name: Prepare signing key
+        id: key
+        env:
+          T2_KEYSTORE_B64: ${{ secrets.T2_KEYSTORE_B64 }}
+          T2_KEY_PASS_IN: ${{ secrets.T2_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${T2_KEYSTORE_B64:-}" ] || [ -z "${T2_KEY_PASS_IN:-}" ]; then
+            echo "signing secrets not configured - the APK will be unsigned"
+            echo "sign=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          KS="$RUNNER_TEMP/release.p12"
+          printf '%s' "$T2_KEYSTORE_B64" | base64 -d > "$KS"
+          chmod 600 "$KS"
+          {
+            echo "sign=true"
+            echo "T2_KEYSTORE=$KS"
+            echo "T2_KEY_ALIAS=${{ secrets.T2_KEY_ALIAS || 'release_key' }}"
+            echo "T2_KEY_PASS=$T2_KEY_PASS_IN"
+          } >> "$GITHUB_OUTPUT"
+          echo "keystore ready: $(stat -c%s "$KS") bytes"
+
+      - name: Patch dex, merge with d8, assemble and sign
+        env:
+          T2_KEYSTORE: ${{ steps.key.outputs.sign == 'true' && steps.key.outputs.T2_KEYSTORE || '' }}
+          T2_KEY_ALIAS: ${{ steps.key.outputs.T2_KEY_ALIAS }}
+          T2_KEY_PASS: ${{ steps.key.outputs.sign == 'true' && steps.key.outputs.T2_KEY_PASS || '' }}
+        run: |
+          set -euo pipefail
+          export T2_ROOT="$PWD" T2_WORK="$PWD/work" T2_OUTDIR="$PWD/out"
+          export T2_SRC="$PWD/out/base-${{ matrix.abi }}.apk" T2_ABI="${{ matrix.abi }}"
+          # no --skip-dex: the dex rewrite and d8 merge happen here
+          set -o pipefail
+          python3 scripts/make.py 2>&1 | tee build.log
+
+      - name: Verify the artifact
+        run: |
+          set -euo pipefail
+          APK="out/termux2-signed-${{ matrix.abi }}.apk"
+          [ -f "$APK" ] || APK="out/termux2-aligned-${{ matrix.abi }}.apk"
+          [ -f "$APK" ] || { echo "no artifact produced"; ls -la out; exit 1; }
+          "$T2_BUILD_TOOLS/zipalign" -c -p 4 "$APK"
+          "$T2_BUILD_TOOLS/aapt" dump badging "$APK" | grep -E "package: name|native-code"
+          python3 - "$APK" <<'PY'
+          import sys, zipfile
+          sys.path.insert(0, "scripts")
+          import bootstrap_layout as bl
+          apk = sys.argv[1]
+          ent = bl.bootstrap_entry_name(apk)
+          with zipfile.ZipFile(apk) as z:
+              so = z.read(ent)
+          lay = bl.find_layout(so)
+          print(f"abi={bl.abi_of(ent)} {lay}")
+          PY
+
+      - name: Verify signature
+        if: steps.key.outputs.sign == 'true'
+        run: |
+          set -euo pipefail
+          S="out/termux2-signed-${{ matrix.abi }}.apk"
+          "$T2_BUILD_TOOLS/apksigner" verify --print-certs "$S"
+          "$T2_BUILD_TOOLS/apksigner" verify --min-sdk-version 24 "$S"
+
+      # the keystore must not survive the job
+      - name: Shred signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.p12" && sync
+
+      - name: Compute checksums
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum termux2-signed-${{ matrix.abi }}.apk > "termux2-${{ matrix.abi }}.sha256" 2>/dev/null \
+            || sha256sum termux2-aligned-${{ matrix.abi }}.apk > "termux2-${{ matrix.abi }}.sha256"
+          cat "termux2-${{ matrix.abi }}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: termux2-${{ matrix.abi }}
+          path: |
+            out/termux2-signed-${{ matrix.abi }}.apk
+            out/termux2-aligned-${{ matrix.abi }}.apk
+            out/termux2-${{ matrix.abi }}.sha256
+          if-no-files-found: warn
+          retention-days: 14
+
+  release:
+    name: attach to release
+    needs: build
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Flatten
+        run: |
+          mkdir -p dist
+          find artifacts -type f \( -name '*.apk' -o -name '*.sha256' \) -exec cp {} dist/ \;
+          ls -la dist
+          cat dist/*.sha256 > SHA256SUMS 2>/dev/null || true
+          cat SHA256SUMS
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TERMUX_VERSION }}
+          name: Termux2 ${{ env.TERMUX_VERSION }}
+          draft: false
+          prerelease: false
+          files: |
+            dist/*.apk
+            SHA256SUMS
+          body: |
+            Termux2 is a rebuilt variant of Termux that installs **side by side** with the
+            original app under the package id `org.termux`.
+
+            Built from upstream Termux `${{ env.TERMUX_VERSION }}` by binary rewrite, not from
+            source. Four ABI variants: `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`.
+
+            Install: `adb install -r termux2-signed-<abi>.apk`
+
+            Verify with `SHA256SUMS`. Signed with the maintainer's own key, so it cannot share
+            data with the official Termux — that is the point.
+
+            Contains no signing key or password. Derivative of
+            [Termux](https://github.com/termux/termux-app), GPLv3.
