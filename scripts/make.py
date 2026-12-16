@@ -217,7 +217,7 @@ def step_sign(labeled):
                             "--ks", ks,
                             "--ks-key-alias", alias,
                             "--ks-pass", pass_spec,
-                            "--v1-signing-enabled", "true",
+                            "--v1-signing-enabled", "false",
                             "--v2-signing-enabled", "true",
                             "--v3-signing-enabled", "true",
                             "--out", signed, aligned],
